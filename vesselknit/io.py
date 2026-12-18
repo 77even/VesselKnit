@@ -109,6 +109,52 @@ def _load_nifti(path: Path) -> sitk.Image:
     return image
 
 
+def _slice_positions(headers):
+    """Project classic, parallel slice origins onto a common patient-space normal.
+
+    Return None if geometry is incomplete or inconsistent. In that case it is
+    unsafe to drop files or to mix geometric and non-geometric sort keys.
+    """
+    normal = reference_orientation = None
+    series_uids = {str(getattr(ds, "SeriesInstanceUID", "")) for ds in headers}
+    if len(series_uids) != 1:
+        return None
+    result = []
+    for ds in headers:
+        try:
+            if int(getattr(ds, "NumberOfFrames", 1)) != 1:
+                return None
+            position = np.asarray(ds.ImagePositionPatient, dtype=float)
+            orientation = np.asarray(ds.ImageOrientationPatient, dtype=float)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if (position.shape != (3,) or orientation.shape != (6,)
+                or not np.isfinite(position).all() or not np.isfinite(orientation).all()):
+            return None
+        if normal is None:
+            reference_orientation = orientation
+            normal = np.cross(orientation[:3], orientation[3:])
+            length = np.linalg.norm(normal)
+            if not np.isfinite(length) or length < 1e-6:
+                return None
+            normal /= length
+        elif not np.allclose(orientation, reference_orientation, rtol=0, atol=1e-4):
+            return None
+        result.append((float(np.dot(position, normal)), position))
+    return result
+
+
+def _instance_sort_key(header):
+    for name in ("InstanceNumber", "SliceLocation"):
+        try:
+            value = float(getattr(header, name))
+            if np.isfinite(value):
+                return value
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return 0.0
+
+
 def _load_dicom(dicom_dir: Path) -> sitk.Image:
     """
     Read a DICOM series from a directory, returning a SimpleITK image.
@@ -122,8 +168,7 @@ def _load_dicom(dicom_dir: Path) -> sitk.Image:
     - GDCM series detection failures (falls back to pydicom-based sorting)
     - Non-standard file naming (numeric filenames → alphabetical misordering)
     - Nested directory structures
-    - Duplicate slices at the same Z position
-    - Incorrect Z-spacing from mis-detected series
+    - Duplicate slice positions in a consistently oriented series
 
     Args:
         dicom_dir: Path to directory containing DICOM files
@@ -162,84 +207,67 @@ def _load_dicom(dicom_dir: Path) -> sitk.Image:
         except RuntimeError:
             continue
 
-    # Step 3: If GDCM failed, manually sort using pydicom
+    # pydicom is optional when GDCM has already selected a series.
+    try:
+        import pydicom
+    except ImportError:
+        pydicom = None
+
+    headers = []
     if not dicom_files:
-        try:
-            import pydicom
-        except ImportError:
+        if pydicom is None:
             raise ImportError(
                 "pydicom is required for DICOM reading. "
                 "Install with: pip install vesselknit[dicom]"
             )
 
         logger.debug("  GDCM series detection failed, falling back to pydicom sorting...")
-        all_dcm_with_pos = []
-
+        dicom_files = []
         for dcm_dir_path in dcm_containing_dirs:
-            for fname in os.listdir(dcm_dir_path):
+            for fname in sorted(os.listdir(dcm_dir_path)):
                 if not fname.lower().endswith(".dcm"):
                     continue
                 fpath = os.path.join(dcm_dir_path, fname)
                 try:
                     ds = pydicom.dcmread(fpath, stop_before_pixels=True)
-                    pos = getattr(ds, "ImagePositionPatient", None)
-                    if pos is not None:
-                        z_pos = float(pos[2])
-                        all_dcm_with_pos.append((z_pos, fpath))
-                    else:
-                        inst = getattr(ds, "InstanceNumber", None)
-                        sloc = getattr(ds, "SliceLocation", None)
-                        if inst is not None:
-                            sort_key = float(inst)
-                        elif sloc is not None:
-                            sort_key = float(sloc)
-                        else:
-                            sort_key = 0.0
-                        all_dcm_with_pos.append((sort_key, fpath))
                 except Exception:
                     continue
-
-        if len(all_dcm_with_pos) < 2:
+                dicom_files.append(fpath)
+                headers.append(ds)
+        if len(dicom_files) < 2:
             raise ValueError(f"Not enough DICOM slices found in: {dicom_dir}")
 
-        # Sort by Z position (ascending)
-        all_dcm_with_pos.sort(key=lambda x: x[0])
-        dicom_files = [fpath for _, fpath in all_dcm_with_pos]
+        positions = _slice_positions(headers)
+        if positions is None:
+            keys = [_instance_sort_key(ds) for ds in headers]
+        else:
+            keys = [projection for projection, _ in positions]
+        order = sorted(range(len(dicom_files)), key=keys.__getitem__)
+        dicom_files = [dicom_files[k] for k in order]
+        headers = [headers[k] for k in order]
         logger.debug(f"  pydicom sorted {len(dicom_files)} files")
+    elif pydicom is not None:
+        try:
+            headers = [pydicom.dcmread(path, stop_before_pixels=True) for path in dicom_files]
+        except Exception:
+            # Retain all files in GDCM order if any header cannot be checked.
+            headers = []
 
-    if not dicom_files:
-        raise ValueError(f"No DICOM files found in: {dicom_dir}")
-
-    # Step 4: Deduplicate slices at the same Z position
-    try:
-        import pydicom
-        dedup_map = {}
-        files_without_pos = []
-        files_with_pos_total = 0
-        for fpath in dicom_files:
-            try:
-                ds = pydicom.dcmread(fpath, stop_before_pixels=True)
-                pos = getattr(ds, "ImagePositionPatient", None)
-                if pos is not None:
-                    files_with_pos_total += 1
-                    z_key = round(float(pos[2]), 4)
-                    if z_key not in dedup_map:
-                        dedup_map[z_key] = fpath
-                else:
-                    files_without_pos.append(fpath)
-            except Exception:
-                # Unreadable — preserve original ordering by keeping the file
-                files_without_pos.append(fpath)
-
-        # Only apply dedup if it actually shrinks the IPP-bearing list
-        if dedup_map and len(dedup_map) < files_with_pos_total:
-            n_before = len(dicom_files)
-            sorted_with_pos = [fpath for _, fpath in sorted(dedup_map.items())]
-            dicom_files = sorted_with_pos + files_without_pos
-            logger.info(f"  Deduplicated DICOM slices: {n_before} → {len(dicom_files)}")
-    except ImportError:
-        pass  # pydicom not available, skip dedup
-
+    # Drop only coincident origins; equal projections alone can also describe
+    # disjoint, in-plane-shifted images. Keep the order chosen by the reader.
+    positions = _slice_positions(headers) if headers else None
+    if positions is not None:
+        seen = {}
+        unique = []
+        for fpath, (projection, position) in zip(dicom_files, positions):
+            origins = seen.setdefault(round(projection, 4), [])
+            if any(np.allclose(position, p, rtol=0, atol=1e-4) for p in origins):
+                continue
+            origins.append(position)
+            unique.append(fpath)
+        if len(unique) != len(dicom_files):
+            logger.info(f"  Deduplicated DICOM slices: {len(dicom_files)} → {len(unique)}")
+            dicom_files = unique
     # Step 5: Read the series with SimpleITK
     reader.SetFileNames(dicom_files)
     reader.MetaDataDictionaryArrayUpdateOn()
@@ -250,31 +278,11 @@ def _load_dicom(dicom_dir: Path) -> sitk.Image:
     except RuntimeError as e:
         raise ValueError(f"Failed to read DICOM series from {dicom_dir}: {e}")
 
-    # Step 6: Validate and fix spacing if needed
-    spacing = list(image.GetSpacing())
-    size = image.GetSize()
-
-    if spacing[2] < 0.3 or spacing[2] > 10.0:
-        logger.warning(f"  Suspicious Z spacing: {spacing[2]:.4f}mm, attempting recalculation...")
-        try:
-            import pydicom
-            ds_first = pydicom.dcmread(dicom_files[0], stop_before_pixels=True)
-            ds_last = pydicom.dcmread(dicom_files[-1], stop_before_pixels=True)
-            z_first = float(ds_first.ImagePositionPatient[2])
-            z_last = float(ds_last.ImagePositionPatient[2])
-            n_slices = size[2]
-            if n_slices > 1:
-                corrected_z_spacing = abs(z_last - z_first) / (n_slices - 1)
-                if 0.3 <= corrected_z_spacing <= 10.0:
-                    logger.info(f"  Corrected Z spacing: {spacing[2]:.4f} → {corrected_z_spacing:.4f}mm")
-                    spacing[2] = corrected_z_spacing
-                    image.SetSpacing(spacing)
-                    origin = list(image.GetOrigin())
-                    origin[2] = min(z_first, z_last)
-                    image.SetOrigin(origin)
-        except Exception as e:
-            logger.warning(f"  Could not recalculate spacing: {e}")
-
+    # Keep the geometry from the series reader. Patient Z is not the slice
+    # axis in general, and replacing it can move or distort an oblique volume.
+    slice_spacing = image.GetSpacing()[2]
+    if slice_spacing < 0.3 or slice_spacing > 10.0:
+        logger.warning(f"  Unusual DICOM slice spacing: {slice_spacing:.4f}mm (preserved)")
     # Convert to Int16 (standard for HU values)
     if image.GetPixelID() != sitk.sitkInt16:
         image = sitk.Cast(image, sitk.sitkInt16)
