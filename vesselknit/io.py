@@ -254,19 +254,34 @@ def _load_dicom(dicom_dir: Path) -> sitk.Image:
             headers = []
 
     # Drop only coincident origins; equal projections alone can also describe
-    # disjoint, in-plane-shifted images. Keep the order chosen by the reader.
+    # disjoint, in-plane-shifted images. Preserve the reader's order if it
+    # is already spatially monotonic.
     positions = _slice_positions(headers) if headers else None
     if positions is not None:
         seen = {}
         unique = []
+        unique_projections = []
         for fpath, (projection, position) in zip(dicom_files, positions):
             origins = seen.setdefault(round(projection, 4), [])
             if any(np.allclose(position, p, rtol=0, atol=1e-4) for p in origins):
                 continue
             origins.append(position)
             unique.append(fpath)
+            unique_projections.append(projection)
         if len(unique) != len(dicom_files):
             logger.info(f"  Deduplicated DICOM slices: {len(dicom_files)} → {len(unique)}")
+            # GDCM may fall back to InstanceNumber/filename ordering when
+            # duplicate origins are present. Once duplicates are removed,
+            # repair a shuffled stack using the same patient-space normal.
+            # Preserve valid ascending OR descending reader order. Do not
+            # impose an arbitrary order on distinct in-plane shifted images
+            # at the same projected position.
+            diffs = np.diff(unique_projections)
+            if (not (np.all(diffs > 0) or np.all(diffs < 0))
+                    and np.all(np.diff(sorted(unique_projections)) > 1e-4)):
+                order = sorted(range(len(unique)), key=unique_projections.__getitem__)
+                unique = [unique[k] for k in order]
+                logger.info("  Reordered deduplicated DICOM slices by spatial position")
             dicom_files = unique
     # Step 5: Read the series with SimpleITK
     reader.SetFileNames(dicom_files)
