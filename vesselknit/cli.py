@@ -99,7 +99,7 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
         metavar="STR",
         help=(
             "Name for the corresponding --stl (used for logging and bridging). "
-            "Defaults to the filename stem."
+            "Defaults to the filename stem. Names must be unique across inputs."
         ),
     )
     parser.add_argument(
@@ -186,6 +186,18 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
             f"Number of --name ({len(args.name)}) must match "
             f"number of --stl ({len(args.stl)})"
         )
+
+    # Masks and label mappings use names as keys, so duplicate names would
+    # silently replace an earlier input. Numeric label IDs may still repeat.
+    names = args.name if args.name is not None else [Path(p).stem for p in args.stl]
+    seen = {}
+    for path, name in zip(args.stl, names):
+        if name in seen:
+            parser.error(
+                f"Duplicate STL name {name!r} for {seen[name]!r} and {path!r}; "
+                "use unique --name values (numeric --label values may repeat)"
+            )
+        seen[name] = path
 
     return args
 

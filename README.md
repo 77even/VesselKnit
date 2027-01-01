@@ -40,6 +40,12 @@ vesselknit \
   --bridge-26conn
 ```
 
+Each STL input must have a unique name (by default, its filename stem).
+If inputs in different directories have the same filename, supply one unique
+`--name` per input, for example `--name portal_a` and `--name portal_b`.
+Numeric `--label` IDs may repeat to combine multiple parts of the same label.
+Optional connectivity repair applies to the whole selected numeric label.
+
 ```python
 from vesselknit import load_reference_image, stl_to_mask, save_nifti
 
